@@ -1,0 +1,278 @@
+/**
+ * GitHub API Integration
+ * Creates repos and pushes files using the GitHub REST API v3
+ * Works 100% from the browser using fetch + personal access token
+ */
+
+import type { FileNode, GitHubUser, GitHubRepo, PushResult, ProjectConfig } from '../types';
+
+const GITHUB_API = 'https://api.github.com';
+
+// ─── User ─────────────────────────────────────────────────────────────────────
+
+export async function getGitHubUser(token: string): Promise<GitHubUser> {
+  const res = await fetch(`${GITHUB_API}/user`, {
+    headers: {
+      Authorization: `Bearer ${token}`,
+      Accept: 'application/vnd.github.v3+json',
+      'X-GitHub-Api-Version': '2022-11-28',
+    },
+  });
+
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.message || `GitHub API error: ${res.status}`);
+  }
+
+  return res.json();
+}
+
+// ─── Create Repository ────────────────────────────────────────────────────────
+
+export async function createRepository(
+  token: string,
+  name: string,
+  description: string,
+  isPrivate: boolean = false
+): Promise<GitHubRepo> {
+  const res = await fetch(`${GITHUB_API}/user/repos`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      Accept: 'application/vnd.github.v3+json',
+      'Content-Type': 'application/json',
+      'X-GitHub-Api-Version': '2022-11-28',
+    },
+    body: JSON.stringify({
+      name,
+      description,
+      private: isPrivate,
+      auto_init: false,
+      has_issues: true,
+      has_projects: true,
+      has_wiki: true,
+    }),
+  });
+
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.message || `Failed to create repository: ${res.status}`);
+  }
+
+  return res.json();
+}
+
+// ─── Encode Content ───────────────────────────────────────────────────────────
+
+function encodeToBase64(content: string): string {
+  try {
+    return btoa(unescape(encodeURIComponent(content)));
+  } catch {
+    return btoa(content);
+  }
+}
+
+// ─── Create File ──────────────────────────────────────────────────────────────
+
+// Removed unused createFile function - batch tree API is used instead
+
+// ─── Flatten File Tree ────────────────────────────────────────────────────────
+
+function flattenFiles(nodes: FileNode[]): Array<{ path: string; content: string }> {
+  const files: Array<{ path: string; content: string }> = [];
+
+  function traverse(nodes: FileNode[]) {
+    for (const node of nodes) {
+      if (node.type === 'file' && node.content !== undefined) {
+        files.push({ path: node.path, content: node.content });
+      }
+      if (node.children) {
+        traverse(node.children);
+      }
+    }
+  }
+
+  traverse(nodes);
+  return files;
+}
+
+// ─── Initialize Repo with Git Tree (Batch API) ────────────────────────────────
+
+async function initRepoWithTree(
+  token: string,
+  owner: string,
+  repo: string,
+  files: Array<{ path: string; content: string }>
+): Promise<void> {
+  // 1. Create blobs for each file
+  const blobs = await Promise.all(
+    files.map(async (file) => {
+      const res = await fetch(`${GITHUB_API}/repos/${owner}/${repo}/git/blobs`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          Accept: 'application/vnd.github.v3+json',
+          'Content-Type': 'application/json',
+          'X-GitHub-Api-Version': '2022-11-28',
+        },
+        body: JSON.stringify({
+          content: encodeToBase64(file.content),
+          encoding: 'base64',
+        }),
+      });
+
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(`Failed to create blob for ${file.path}: ${err.message || res.status}`);
+      }
+
+      const blob = await res.json();
+      return { path: file.path, sha: blob.sha };
+    })
+  );
+
+  // 2. Create tree
+  const treeRes = await fetch(`${GITHUB_API}/repos/${owner}/${repo}/git/trees`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      Accept: 'application/vnd.github.v3+json',
+      'Content-Type': 'application/json',
+      'X-GitHub-Api-Version': '2022-11-28',
+    },
+    body: JSON.stringify({
+      tree: blobs.map((b) => ({
+        path: b.path,
+        mode: '100644',
+        type: 'blob',
+        sha: b.sha,
+      })),
+    }),
+  });
+
+  if (!treeRes.ok) {
+    const err = await treeRes.json().catch(() => ({}));
+    throw new Error(`Failed to create tree: ${err.message || treeRes.status}`);
+  }
+
+  const tree = await treeRes.json();
+
+  // 3. Create commit
+  const commitRes = await fetch(`${GITHUB_API}/repos/${owner}/${repo}/git/commits`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      Accept: 'application/vnd.github.v3+json',
+      'Content-Type': 'application/json',
+      'X-GitHub-Api-Version': '2022-11-28',
+    },
+    body: JSON.stringify({
+      message: '🔥 Initial commit — Generated by GitForge AI\n\nThis project was scaffolded automatically by GitForge AI.\nhttps://gitforge.ai',
+      tree: tree.sha,
+      parents: [],
+    }),
+  });
+
+  if (!commitRes.ok) {
+    const err = await commitRes.json().catch(() => ({}));
+    throw new Error(`Failed to create commit: ${err.message || commitRes.status}`);
+  }
+
+  const commit = await commitRes.json();
+
+  // 4. Create main branch reference
+  const refRes = await fetch(`${GITHUB_API}/repos/${owner}/${repo}/git/refs`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      Accept: 'application/vnd.github.v3+json',
+      'Content-Type': 'application/json',
+      'X-GitHub-Api-Version': '2022-11-28',
+    },
+    body: JSON.stringify({
+      ref: 'refs/heads/main',
+      sha: commit.sha,
+    }),
+  });
+
+  if (!refRes.ok) {
+    const err = await refRes.json().catch(() => ({}));
+    // Ignore "reference already exists" error
+    if (!err.message?.includes('already exists')) {
+      throw new Error(`Failed to create branch: ${err.message || refRes.status}`);
+    }
+  }
+}
+
+// ─── Main Push Function ───────────────────────────────────────────────────────
+
+export async function pushToGitHub(
+  token: string,
+  config: ProjectConfig,
+  files: FileNode[],
+  isPrivate: boolean,
+  onProgress: (msg: string, progress: number) => void
+): Promise<PushResult> {
+  try {
+    onProgress('Authenticating with GitHub...', 5);
+    const user = await getGitHubUser(token);
+
+    onProgress(`Creating repository: ${config.name}...`, 20);
+    const repo = await createRepository(token, config.name, config.description, isPrivate);
+
+    onProgress('Preparing files for upload...', 40);
+    const flatFiles = flattenFiles(files);
+
+    onProgress(`Uploading ${flatFiles.length} files to GitHub...`, 60);
+    await initRepoWithTree(token, user.login, config.name, flatFiles);
+
+    onProgress('Finalizing repository...', 90);
+    await new Promise((r) => setTimeout(r, 500));
+
+    onProgress('Repository created successfully! 🎉', 100);
+
+    return {
+      success: true,
+      repoUrl: repo.html_url,
+      filesCreated: flatFiles.length,
+    };
+  } catch (error) {
+    const message = error instanceof Error ? error.message : 'Unknown error';
+    return {
+      success: false,
+      error: message,
+    };
+  }
+}
+
+// ─── Validate Token ───────────────────────────────────────────────────────────
+
+export async function validateToken(token: string): Promise<{ valid: boolean; user?: GitHubUser; error?: string }> {
+  try {
+    const user = await getGitHubUser(token);
+    return { valid: true, user };
+  } catch (error) {
+    return {
+      valid: false,
+      error: error instanceof Error ? error.message : 'Invalid token',
+    };
+  }
+}
+
+// ─── Check Repo Name Available ────────────────────────────────────────────────
+
+export async function checkRepoAvailable(
+  token: string,
+  username: string,
+  repoName: string
+): Promise<boolean> {
+  const res = await fetch(`${GITHUB_API}/repos/${username}/${repoName}`, {
+    headers: {
+      Authorization: `Bearer ${token}`,
+      Accept: 'application/vnd.github.v3+json',
+      'X-GitHub-Api-Version': '2022-11-28',
+    },
+  });
+  // 404 means available
+  return res.status === 404;
+}
